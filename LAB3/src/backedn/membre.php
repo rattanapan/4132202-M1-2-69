@@ -1,109 +1,49 @@
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Members</title>
-<style>
-	body { font-family: system-ui, sans-serif; max-width: 640px; margin: 40px auto; padding: 0 16px; }
-	form { max-width: 360px; }
-	label { display: block; margin-top: 12px; }
-	input { width: 100%; padding: 8px; box-sizing: border-box; }
-	button { padding: 8px 12px; margin-top: 16px; }
-	table { width: 100%; border-collapse: collapse; margin-top: 32px; }
-	th, td { border: 1px solid #ccc; padding: 8px; text-align: left; }
-	td button { margin: 0 4px 0 0; padding: 4px 8px; }
-</style>
-</head>
-<body>
-<h1 id="title">Add Member</h1>
-<form id="form">
-	<label>ID <input name="id" required maxlength="45"></label>
-	<label>Name <input name="name" maxlength="255"></label>
-	<label>Age <input name="age" type="number" min="0"></label>
-	<label>Password <input name="password" type="password" required></label>
-	<button id="save">Save</button>
-	<button type="button" id="cancel" hidden>Cancel</button>
-</form>
-<p id="msg" role="status"></p>
+<?php
+header('Content-Type: application/json');
+require 'condb.php';
 
-<table>
-	<thead><tr><th>ID</th><th>Name</th><th>Age</th><th>Actions</th></tr></thead>
-	<tbody id="rows"></tbody>
-</table>
+function reply($code, $body) {
+	http_response_code($code);
+	exit(json_encode($body));
+}
 
-<script>
-const API = '../backend/member.php';
-const form = document.getElementById('form');
-const msg = document.getElementById('msg');
-let editing = false;
+$method = $_SERVER['REQUEST_METHOD'];
 
-async function call(method, body) {
-	try {
-		const res = await fetch(API, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-		const data = await res.json();
-		msg.textContent = data.message || data.error;
-		return res.ok;
-	} catch {
-		msg.textContent = 'Server error';
-		return false;
+if ($method === 'GET') {
+	reply(200, $conn->query('SELECT id, name, age FROM tb_member ORDER BY id')->fetchAll(PDO::FETCH_ASSOC));
+}
+
+// accept JSON body or form data
+$data = json_decode(file_get_contents('php://input'), true) ?: $_POST;
+$id = trim($data['id'] ?? '');
+$name = $data['name'] ?? null;
+$age = ($data['age'] ?? '') === '' ? null : $data['age'];
+$password = $data['password'] ?? '';
+
+if ($id === '') reply(400, ['error' => 'id required']);
+if ($age !== null && filter_var($age, FILTER_VALIDATE_INT) === false) reply(400, ['error' => 'age must be an integer']);
+
+try {
+	if ($method === 'POST') {
+		if ($password === '') reply(400, ['error' => 'password required']);
+		$stmt = $conn->prepare('INSERT INTO tb_member (id, name, age, password) VALUES (?, ?, ?, ?)');
+		$stmt->execute([$id, $name, $age, password_hash($password, PASSWORD_DEFAULT)]);
+		reply(201, ['message' => 'Member created', 'id' => $id]);
 	}
-}
-
-async function load() {
-	const rows = document.getElementById('rows');
-	rows.replaceChildren();
-	const members = await (await fetch(API)).json();
-	for (const m of members) {
-		const tr = rows.insertRow();
-		for (const v of [m.id, m.name, m.age]) tr.insertCell().textContent = v ?? '';
-		const actions = tr.insertCell();
-		const edit = actions.appendChild(document.createElement('button'));
-		edit.textContent = 'Edit';
-		edit.onclick = () => startEdit(m);
-		const del = actions.appendChild(document.createElement('button'));
-		del.textContent = 'Delete';
-		del.onclick = async () => {
-			if (confirm(`Delete member ${m.id}?`) && await call('DELETE', { id: m.id })) load();
-		};
+	if ($method === 'PUT') {
+		// empty password = keep the current one
+		$stmt = $conn->prepare('UPDATE tb_member SET name = ?, age = ?, password = COALESCE(?, password) WHERE id = ?');
+		$stmt->execute([$name, $age, $password === '' ? null : password_hash($password, PASSWORD_DEFAULT), $id]);
+		$exists = $conn->prepare('SELECT 1 FROM tb_member WHERE id = ?');
+		$exists->execute([$id]);
+		$exists->fetch() ? reply(200, ['message' => 'Member updated']) : reply(404, ['error' => 'Member not found']);
 	}
-}
-
-function startEdit(m) {
-	editing = true;
-	form.id.value = m.id;
-	form.id.readOnly = true;
-	form.name.value = m.name ?? '';
-	form.age.value = m.age ?? '';
-	form.password.value = '';
-	form.password.required = false;
-	form.password.placeholder = 'Leave blank to keep current';
-	document.getElementById('title').textContent = 'Edit Member';
-	document.getElementById('cancel').hidden = false;
-}
-
-function stopEdit() {
-	editing = false;
-	form.reset();
-	form.id.readOnly = false;
-	form.password.required = true;
-	form.password.placeholder = '';
-	document.getElementById('title').textContent = 'Add Member';
-	document.getElementById('cancel').hidden = true;
-}
-
-document.getElementById('cancel').onclick = stopEdit;
-
-form.addEventListener('submit', async (e) => {
-	e.preventDefault();
-	if (await call(editing ? 'PUT' : 'POST', Object.fromEntries(new FormData(form)))) {
-		stopEdit();
-		load();
+	if ($method === 'DELETE') {
+		$stmt = $conn->prepare('DELETE FROM tb_member WHERE id = ?');
+		$stmt->execute([$id]);
+		$stmt->rowCount() ? reply(200, ['message' => 'Member deleted']) : reply(404, ['error' => 'Member not found']);
 	}
-});
-
-load();
-</script>
-</body>
-</html>
-
+	reply(405, ['error' => 'Method not allowed']);
+} catch (PDOException $e) {
+	$e->errorInfo[1] == 1062 ? reply(409, ['error' => 'id already exists']) : reply(500, ['error' => 'Database error']);
+}
